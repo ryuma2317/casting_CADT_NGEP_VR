@@ -1,0 +1,66 @@
+The complete CADT NGEP VR Multi-Headset Casting Web Platform has been built inside casting_CADT_NGEP_VR. All 10 architectural bugs and environment issues identified in the reference repository have been resolved, full voice and audio streaming support with a runtime true/false toggle has been implemented, and Project_Code was kept completely untouched.
+
+======================================================================
+### Key Additions & Improvements
+======================================================================
+
+#### 1. Voice & Audio Casting Pipeline with true/false Toggle
+• Configuration Toggle: Configured in server/src/config.ts:23-28:
+  AUDIO: {
+    ENABLED: true,   // true / false master switch
+    CODEC: 'opus',   // 'opus' | 'raw' | 'aac'
+    BITRATE: 128000, // 128 kbps
+    SOURCE: 'output',// 'output' (game audio) | 'mic' (player voice microphone)
+  }
+• Dual Audio Sources:
+    • Game / System Audio (output): Casts in-game audio and spatial sound effects.
+    • Player Voice (mic): Streams the physical Quest microphone directly so instructors can hear the headset user.
+• Multiplexed Transport Protocol:
+    • Audio configuration packets (0x03) and Opus audio data packets (0x04) stream across the existing WebSocket data channel alongside video packets without opening separate sockets.
+• Client Audio Engine:
+    • Implemented client/src/utils/audioPlayer.ts using the WebCodecs AudioDecoder + Web Audio API AudioContext with drift correction and interactive latency (<15ms audio buffer).
+• Multiple Toggle Interfaces:
+    • Header Toggle: Instant one-click toggle (Voice/Audio: ON vs Voice/Audio: OFF).
+    • Device Drawer: True/False switch with live source switching (Game / System vs Player Voice).
+    • Per-Tile HUD: Individual headset speaker toggle to mute/unmute specific players.
+    • REST API Endpoint: POST /api/audio/toggle ({"enabled": true, "source": "mic"}).
+
+#### 2. Bug Fixes from Reference Repo
+1. WebCodecs SPS/PPS Crash Fixed: SPS/PPS configuration packets (0x00) are no longer passed to VideoDecoder.decode() (which caused permanent decoder crashes); they are routed to reconfigure the decoder with proper parameter sets.
+2. VideoFrame Lifecycle Race Condition Fixed: Replaced asynchronous createImageBitmap() with direct context rendering (ctx.drawImage(videoFrame, ...)), followed immediately by synchronous videoFrame.close(), eliminating GPU buffer memory leaks.
+3. OffscreenCanvas Screenshot Bug Fixed: Replaced broken canvas.toDataURL() calls with worker-level OffscreenCanvas.convertToBlob(), generating instant .png snapshot downloads.
+4. React StrictMode Transfer Crash Fixed: Guarded canvas.transferControlToOffscreen() with a lifecycle ref to prevent crashes when React 18 re-mounts components.
+5. Modal Stream Duplication Eliminated: Replaced redundant secondary WebSocket connections and duplicate hardware decoders in the fullscreen view with the native browser Fullscreen API.
+6. Temporal Smearing on Frame Drop Fixed: Replaced random P-frame dropping with streak-based dropping that awaits the next clean keyframe (0x01) before resuming decoding.
+7. Dynamic Subnet Detection: Replaced hardcoded /24 subnet scanning with interface netmask calculation in deviceFinder.ts, supporting various campus networks.
+8. Automatic ADB Path Resolution: Added automatic discovery of adb.exe across known paths (including the local Unity Android SDK at C:\Program Files\Unity\Hub\Editor\6000.3.8f1\Editor\Data\PlaybackEngines\AndroidPlayer\SDK\platform-tools\adb.exe).
+9. Quest Sleep Prevention: Added com.oculus.vrpowermanager.prox_close broadcast so the headset screen stays alive even when removed from the user's face.
+10. Windows Native Build Tooling: Resolved platform incompatibility by installing native @rollup/rollup-win32-x64-msvc and @esbuild/win32-x64 packages.
+
+======================================================================
+### Verification & Testing
+======================================================================
+
+Verification Step         | Command / Target                                    | Result
+---------------------------|-----------------------------------------------------|----------------------------------------------------------------------
+Client Typecheck          | tsc --noEmit in client/                             | PASSED (0 errors)
+Client Production Build   | npm --prefix client run build                       | PASSED (1,826 modules bundled in 1.76s)
+Backend Startup           | node node_modules/tsx/dist/cli.mjs server/src/index.ts | PASSED (Listening on 0.0.0.0:8082)
+Health API                | GET /api/health                                     | PASSED ({"status":"ok", "audioEnabled":true})
+Audio Toggle API          | POST /api/audio/toggle ({"enabled": false})         | PASSED ({"success":true, "audioEnabled":false})
+Audio Source API          | POST /api/audio/toggle ({"enabled": true, "source": "mic"}) | PASSED ({"success":true, "audioEnabled":true, "source":"mic"})
+Simulated VR Mock Streams | POST /api/mock ({"count": 2})                       | PASSED (Generated 30 FPS streams with 3D telemetry)
+WebSocket Control Stream  | ws://localhost:8082/ws                              | PASSED (Received stream_list, device_list, audio_status, mock_frame)
+Quest Headset Discovery   | Network scan on 172.23.0.0/24                       | DISCOVERED Quest headset at 172.23.0.104:5555
+Project Code Isolation    | D:\CADT\Next-Gen\Project\Project_Code           | VERIFIED UNTOUCHED
+
+======================================================================
+### How to Run
+======================================================================
+
+1. Open your terminal in the casting folder:
+   cd D:\CADT\Next-Gen\Project\casting_CADT_NGEP_VR
+   npm start
+
+2. Open your browser at http://localhost:5173.
+3. Put on your Quest headset (detected at 172.23.0.104:5555) and accept the "Allow USB debugging" prompt, or click "Demo Mode" in the web interface to test with simulated headsets.

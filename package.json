@@ -1,0 +1,47 @@
+{
+  "name": "cadt-castingvr-web",
+  "version": "2.0.0",
+  "description": "Ultra-low-latency Meta Quest Multi-VR Web Streaming System with CADT Branding",
+  "main": "server/src/index.ts",
+  "scripts": {
+    "start": "concurrently -n \"BACKEND,FRONTEND\" -c \"cyan.bold,magenta.bold\" \"tsx server/src/index.ts\" \"npm --prefix client run dev\"",
+    "dev": "concurrently -n \"BACKEND,FRONTEND\" -c \"cyan.bold,magenta.bold\" \"tsx server/src/index.ts\" \"npm --prefix client run dev\"",
+    "dev:server": "tsx watch server/src/index.ts",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build",
+    "showcase": "npm run build && npm run serve",
+    "serve": "tsx server/src/index.ts"
+  },
+  "dependencies": {
+    "@esbuild/win32-x64": "^0.28.2",
+    "@yume-chan/adb": "^2.6.3",
+    "@yume-chan/adb-scrcpy": "^2.3.2",
+    "@yume-chan/adb-server-node-tcp": "^2.5.2",
+    "@yume-chan/fetch-scrcpy-server": "^1.0.0",
+    "@yume-chan/scrcpy": "^2.3.0",
+    "@yume-chan/stream-extra": "^2.3.0",
+    "concurrently": "^9.1.2",
+    "cors": "^2.8.5",
+    "evilscan": "^1.9.1",
+    "express": "^5.1.0",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.3",
+    "@types/node": "^22.13.5",
+    "@types/ws": "^8.5.14",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  },
+  "keywords": [
+    "meta-quest",
+    "vr-streaming",
+    "scrcpy",
+    "webcodecs",
+    "cadt",
+    "multi-vr"
+  ],
+  "author": "CADT Innovation",
+  "license": "ISC"
+}
