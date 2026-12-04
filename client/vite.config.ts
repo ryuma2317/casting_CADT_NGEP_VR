@@ -6,18 +6,17 @@ export default defineConfig({
   server: {
     port: 5174,
     strictPort: true,
-    host: '0.0.0.0',
+    host: '127.0.0.1',
     proxy: {
       '/api': {
-        target: 'http://localhost:8082',
-        changeOrigin: true,
+        target: 'http://127.0.0.1:8082',
       },
       '/ws': {
-        target: 'ws://localhost:8082',
+        target: 'ws://127.0.0.1:8082',
         ws: true,
       },
       '/stream': {
-        target: 'ws://localhost:8082',
+        target: 'ws://127.0.0.1:8082',
         ws: true,
       }
     }

@@ -11,6 +11,7 @@ let lastStatsTime = performance.now();
 let lastConfigData: Uint8Array | null = null;
 let activeCodecString: string | null = null;
 let needsKeyframe = true;
+let decoderRevision = 0;
 
 const CODEC_DESCRIPTORS: Record<string, string> = {
   h264: 'avc1.640032',
@@ -18,12 +19,17 @@ const CODEC_DESCRIPTORS: Record<string, string> = {
 };
 
 function createDecoder(codec: 'h264' | 'h265'): void {
+  const revision = ++decoderRevision;
   if (decoder && decoder.state !== 'closed') {
     try { decoder.close(); } catch {}
   }
 
   decoder = new VideoDecoder({
     output: (videoFrame: VideoFrame) => {
+      if (revision !== decoderRevision) {
+        videoFrame.close();
+        return;
+      }
       frameRenderCount++;
 
       if (canvas && ctx) {
@@ -47,6 +53,7 @@ function createDecoder(codec: 'h264' | 'h265'): void {
       videoFrame.close();
     },
     error: (err: DOMException) => {
+      if (revision !== decoderRevision) return;
       console.warn('[Worker] VideoDecoder error:', err.message);
       self.postMessage({ type: 'error', message: err.message });
 
@@ -59,6 +66,7 @@ function createDecoder(codec: 'h264' | 'h265'): void {
       decoder = null;
 
       setTimeout(() => {
+        if (revision !== decoderRevision) return;
         try {
           createDecoder(activeCodec);
           configureDecoder(activeCodec);
@@ -102,27 +110,14 @@ function configureDecoder(codec: 'h264' | 'h265'): void {
   }
 }
 
-function initDecoder(offscreenCanvas: OffscreenCanvas, codec: 'h264' | 'h265') {
-  canvas = offscreenCanvas;
-  activeCodec = codec;
-  activeCodecString = null;
-  frameRenderCount = 0;
-  lastConfigData = null;
-  needsKeyframe = true;
-
-  ctx = canvas.getContext('2d') as OffscreenCanvasRenderingContext2D;
-
-  createDecoder(codec);
-  configureDecoder(codec);
-}
-
 self.onmessage = (event: MessageEvent) => {
   const { type, payload } = event.data || {};
 
   switch (type) {
     case 'init': {
-      const { canvas: offCanvas, codec } = payload;
-      initDecoder(offCanvas, codec || 'h265');
+      const offscreen: OffscreenCanvas = payload.canvas;
+      canvas = offscreen;
+      ctx = offscreen.getContext('2d');
       break;
     }
 
@@ -196,6 +191,7 @@ self.onmessage = (event: MessageEvent) => {
     }
 
     case 'stop': {
+      decoderRevision++;
       if (decoder && decoder.state !== 'closed') {
         try { decoder.close(); } catch {}
       }

@@ -27,7 +27,7 @@ function findAdbExecutable(): string {
 
 export const CONFIG = {
   PORT: parseInt(process.env.PORT || '8082', 10),
-  HOST: process.env.HOST || '0.0.0.0',
+  HOST: process.env.HOST || '127.0.0.1',
   VIEWER_PORT: parseInt(process.env.VIEWER_PORT || '8083', 10),
   ADB: {
     HOST: process.env.ADB_HOST || '127.0.0.1',

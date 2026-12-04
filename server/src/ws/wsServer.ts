@@ -16,6 +16,7 @@ import {
 import { QUEST_CROP_PRESETS } from '../scrcpy/presets';
 import { CONFIG } from '../config';
 import { safeJsonStringify } from '../utils/json';
+import { OperatorAccess } from '../operatorAccess';
 
 export class VRStreamingServer extends EventEmitter {
   private server: http.Server;
@@ -33,8 +34,11 @@ export class VRStreamingServer extends EventEmitter {
   private retryTimers = new Map<string, NodeJS.Timeout>();
   private retryCounts = new Map<string, number>();
   private stoppingStreams = new Map<string, Promise<void>>();
+  private disconnectingDevices = new Map<string, ReturnType<AdbManager['disconnectDevice']>>();
+  private mockUpdate: Promise<void> = Promise.resolve();
 
-  constructor(server: http.Server, adbManager: AdbManager, viewerServer?: http.Server) {
+  constructor(server: http.Server, adbManager: AdbManager, viewerServer?: http.Server,
+              private readonly operatorAccess = new OperatorAccess()) {
     super();
     this.server = server;
     this.adbManager = adbManager;
@@ -52,6 +56,10 @@ export class VRStreamingServer extends EventEmitter {
 
   private setupHttpUpgrade(server: http.Server, viewerOnly: boolean): void {
     server.on('upgrade', (request, socket, head) => {
+      if (!viewerOnly && this.operatorAccess.check(request) !== 200) {
+        socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        return;
+      }
       let pathname: string;
       try {
         pathname = new URL(request.url || '/', 'http://localhost').pathname;
@@ -76,6 +84,7 @@ export class VRStreamingServer extends EventEmitter {
 
   private setupControlChannel(): void {
     this.wssControl.on('connection', (ws: WebSocket, _request: http.IncomingMessage, viewerOnly: boolean) => {
+      ws.on('error', () => ws.terminate());
       this.controlClients.add(ws);
       if (viewerOnly) this.viewerClients.add(ws);
       console.log(`[ControlWS] Client connected. Total control clients: ${this.controlClients.size}`);
@@ -124,6 +133,7 @@ export class VRStreamingServer extends EventEmitter {
 
   private setupDataChannel(): void {
     this.wssData.on('connection', (ws: WebSocket, request: http.IncomingMessage, viewerOnly: boolean) => {
+      ws.on('error', () => ws.terminate());
       let streamId: string;
       try {
         const pathname = new URL(request.url || '/', 'http://localhost').pathname;
@@ -231,7 +241,8 @@ export class VRStreamingServer extends EventEmitter {
   }
 
   private scheduleRetry(deviceId: string): void {
-    if (this.retryTimers.has(deviceId) || !this.adbManager.getDevice(deviceId)) return;
+    if (this.retryTimers.has(deviceId) || this.activeStreams.has(deviceId) || this.disconnectingDevices.has(deviceId) ||
+        this.adbManager.isDisconnectRequested(deviceId) || !this.adbManager.getDevice(deviceId)) return;
     const attempts = (this.retryCounts.get(deviceId) || 0) + 1;
     this.retryCounts.set(deviceId, attempts);
     const delay = Math.min(2000 * 2 ** Math.min(attempts - 1, 3), 15000);
@@ -246,6 +257,8 @@ export class VRStreamingServer extends EventEmitter {
   public async startDeviceStream(device: DeviceInfo): Promise<StreamSession | null> {
     const stopping = this.stoppingStreams.get(device.id);
     if (stopping) await stopping;
+    if (this.disconnectingDevices.has(device.id) || this.adbManager.isDisconnectRequested(device.id) ||
+        this.adbManager.getDevice(device.id) !== device) return null;
     if (this.activeStreams.has(device.id)) {
       return this.activeStreams.get(device.id)!;
     }
@@ -286,16 +299,19 @@ export class VRStreamingServer extends EventEmitter {
       this.activeStreams.set(device.id, session);
 
       session.on('ended', () => {
+        if (this.activeStreams.get(device.id) !== session) return;
         void this.stopStream(device.id).then(() => this.scheduleRetry(device.id));
       });
 
       session.on('error', (err: Error) => {
+        if (this.activeStreams.get(device.id) !== session) return;
         console.error(`[Server] Stream error for ${device.id}:`, err);
         this.broadcastControl({ type: 'log', level: 'error', message: `${device.id}: ${err.message}` });
         void this.stopStream(device.id).then(() => this.scheduleRetry(device.id));
       });
 
       session.on('metadata', (info) => {
+        if (this.activeStreams.get(device.id) !== session) return;
         this.broadcastControl({
           type: 'stream_available',
           stream: info,
@@ -303,12 +319,9 @@ export class VRStreamingServer extends EventEmitter {
       });
 
       await scrcpyServer.start();
+      if (this.activeStreams.get(device.id) !== session || !scrcpyServer.running) return null;
       this.retryCounts.delete(device.id);
 
-      this.broadcastControl({
-        type: 'stream_available',
-        stream: session.getInfo(),
-      });
       this.broadcastControl({
         type: 'stream_list',
         streams: this.getStreamList(),
@@ -316,13 +329,28 @@ export class VRStreamingServer extends EventEmitter {
 
       return session;
     } catch (err: any) {
+      if (session && this.activeStreams.get(device.id) !== session) return null;
       console.error(`[Server] Failed to start stream for ${device.id}:`, err.message);
-      if (session) await session.destroy();
-      this.activeStreams.delete(device.id);
+      if (session) await this.stopStream(device.id);
       this.broadcastControl({ type: 'log', level: 'error', message: `${device.id}: ${err.message}` });
       this.scheduleRetry(device.id);
       return null;
     }
+  }
+
+  public disconnectDevice(deviceId: string): ReturnType<AdbManager['disconnectDevice']> {
+    const id = this.findDevice(deviceId)?.id ?? deviceId;
+    const pending = this.disconnectingDevices.get(id);
+    if (pending) return pending;
+    this.cancelRetry(id);
+    const task = Promise.all([this.adbManager.disconnectDevice(id), this.stopStream(id)])
+      .then(([result]) => result)
+      .finally(() => {
+        this.disconnectingDevices.delete(id);
+        if (this.adbManager.getDevice(id)?.isWireless) this.scheduleRetry(id);
+      });
+    this.disconnectingDevices.set(id, task);
+    return task;
   }
 
   public async stopStream(deviceId: string): Promise<void> {
@@ -330,7 +358,6 @@ export class VRStreamingServer extends EventEmitter {
     if (stopping) return stopping;
     const session = this.findStreamSession(deviceId);
     if (session) {
-      this.activeStreams.delete(session.id);
       this.activeStreams.delete(deviceId);
       const task = (async () => {
         console.log(`[Server] Stopping stream session for ${deviceId}...`);
@@ -349,9 +376,7 @@ export class VRStreamingServer extends EventEmitter {
         if (!message.capabilities.h265 && this.activeCodec === 'h265') {
           console.log('[Server] Client does not support H.265. Switching global codec to H.264...');
           this.activeCodec = 'h264';
-          for (const session of this.activeStreams.values()) {
-            await session.setCodec('h264');
-          }
+          await Promise.allSettled(Array.from(this.activeStreams.values(), (session) => session.setCodec('h264')));
           this.broadcastControl({
             type: 'codec_status',
             activeCodec: 'h264',
@@ -382,21 +407,21 @@ export class VRStreamingServer extends EventEmitter {
 
       case 'disconnect_device': {
         console.log(`[Server] Client requested disconnect for device: ${message.deviceId}`);
-        this.cancelRetry(message.deviceId);
-        await this.stopStream(message.deviceId);
-        await this.adbManager.disconnectDevice(message.deviceId);
+        await this.disconnectDevice(message.deviceId);
         break;
       }
 
       case 'restart_stream': {
         console.log(`[Server] Client requested stream restart for: ${message.streamId}`);
-        this.cancelRetry(message.streamId);
-        await this.stopStream(message.streamId);
         const device = this.findDevice(message.streamId);
         if (device) {
           if (message.codec) this.activeCodec = message.codec;
           if (message.crop) device.cropSettings = message.crop;
+          this.cancelRetry(device.id);
+          await this.stopStream(device.id);
           await this.startDeviceStream(device);
+        } else {
+          await this.stopStream(message.streamId);
         }
         break;
       }
@@ -416,21 +441,10 @@ export class VRStreamingServer extends EventEmitter {
       }
 
       case 'toggle_audio': {
+        if (typeof message.enabled !== 'boolean' ||
+            (message.source !== undefined && message.source !== 'output' && message.source !== 'mic')) break;
         console.log(`[Server] Client toggled audio: enabled=${message.enabled}, source=${message.source || this.audioSource}`);
-        this.audioEnabled = message.enabled;
-        if (message.source) this.audioSource = message.source;
-        CONFIG.AUDIO.ENABLED = message.enabled;
-
-        // Apply audio setting to all active streams
-        for (const session of this.activeStreams.values()) {
-          await session.setAudio(message.enabled, message.source);
-        }
-
-        this.broadcastControl({
-          type: 'audio_status',
-          audioEnabled: this.audioEnabled,
-          audioSource: this.audioSource,
-        });
+        await this.setAudioEnabled(message.enabled, message.source);
         break;
       }
 
@@ -442,7 +456,13 @@ export class VRStreamingServer extends EventEmitter {
     }
   }
 
-  public async setMockStreams(count: number): Promise<void> {
+  public setMockStreams(count: number): Promise<void> {
+    const task = this.mockUpdate.then(() => this.replaceMockStreams(count));
+    this.mockUpdate = task.catch(() => {});
+    return task;
+  }
+
+  private async replaceMockStreams(count: number): Promise<void> {
     count = Number.isFinite(count) ? Math.max(0, Math.min(8, Math.floor(count))) : 0;
     // Clear existing mock generators
     await Promise.all(Array.from(this.mockGenerators.keys()).map((id) => this.stopStream(id)));
@@ -527,18 +547,20 @@ export class VRStreamingServer extends EventEmitter {
     return this.audioEnabled;
   }
 
-  public setAudioEnabled(enabled: boolean, source?: 'output' | 'mic'): void {
+  public getAudioSource(): 'output' | 'mic' {
+    return this.audioSource;
+  }
+
+  public async setAudioEnabled(enabled: boolean, source?: 'output' | 'mic'): Promise<void> {
     this.audioEnabled = enabled;
     if (source) this.audioSource = source;
-    CONFIG.AUDIO.ENABLED = enabled;
-    for (const session of this.activeStreams.values()) {
-      session.setAudio(enabled, source).catch(() => {});
-    }
+    const updates = Array.from(this.activeStreams.values(), (session) => session.setAudio(enabled, this.audioSource));
     this.broadcastControl({
       type: 'audio_status',
       audioEnabled: this.audioEnabled,
       audioSource: this.audioSource,
     });
+    await Promise.allSettled(updates);
   }
 
   private sendToClient(ws: WebSocket, message: ServerControlMessage): void {
@@ -557,6 +579,10 @@ export class VRStreamingServer extends EventEmitter {
     for (const client of this.controlClients) {
       if (client.readyState === WebSocket.OPEN) {
         if (this.viewerClients.has(client) && !viewerMessageTypes.has(message.type)) continue;
+        if (client.bufferedAmount > CONFIG.SCRCPY.BACKPRESSURE_BUFFER_LIMIT_BYTES) {
+          if (message.type !== 'mock_frame' && message.type !== 'stats') client.terminate();
+          continue;
+        }
         try {
           client.send(data);
         } catch (err) {

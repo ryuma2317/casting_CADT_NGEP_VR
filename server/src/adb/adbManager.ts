@@ -1,4 +1,4 @@
-import { exec, execFile } from 'child_process';
+import { execFile } from 'child_process';
 import util from 'util';
 import { EventEmitter } from 'events';
 import { Adb, AdbServerClient } from '@yume-chan/adb';
@@ -9,7 +9,6 @@ import { detectQuestModel, QUEST_CROP_PRESETS } from '../scrcpy/presets';
 import { provisionQuestHeadset } from './questProvisioner';
 import { DeviceFinder } from './deviceFinder';
 
-const execAsync = util.promisify(exec);
 const execFileAsync = util.promisify(execFile);
 
 function parseEndpoint(target: string, defaultPort?: number): string | null {
@@ -18,7 +17,7 @@ function parseEndpoint(target: string, defaultPort?: number): string | null {
   const octets = match[1].split('.').map(Number);
   const port = match[2] ? Number(match[2]) : defaultPort;
   if (octets.some((octet) => octet > 255) || !port || port < 1 || port > 65535) return null;
-  return `${match[1]}:${port}`;
+  return `${octets.join('.')}:${port}`;
 }
 
 export class AdbManager extends EventEmitter {
@@ -30,6 +29,9 @@ export class AdbManager extends EventEmitter {
   private wirelessReconnectTimer: NodeJS.Timeout | null = null;
   private reconnectingWireless = false;
   private wirelessTargets = new Set<string>();
+  private wirelessIntentRevision = 0;
+  private manuallyDisconnected = new Map<string, number>();
+  private wirelessOperations = new Map<string, Promise<unknown>>();
   private refreshPromise: Promise<DeviceInfo[]> | null = null;
   public deviceFinder: DeviceFinder;
 
@@ -38,7 +40,7 @@ export class AdbManager extends EventEmitter {
     this.deviceFinder = new DeviceFinder();
 
     this.deviceFinder.on('device_found', async ({ ip, port }) => {
-      await this.connectWirelessIp(`${ip}:${port}`);
+      await this.connectWirelessIp(`${ip}:${port}`, true);
     });
   }
 
@@ -56,7 +58,7 @@ export class AdbManager extends EventEmitter {
     } catch (err: any) {
       console.log(`[AdbManager] ADB daemon not responding. Starting adb daemon via system 'adb start-server'...`);
       try {
-        await execAsync(`"${CONFIG.ADB.CLI_PATH}" start-server`);
+        await execFileAsync(CONFIG.ADB.CLI_PATH, ['start-server'], { timeout: 10000 });
         await new Promise((r) => setTimeout(r, 800));
         this.connector = new AdbServerNodeTcpConnector({
           host: CONFIG.ADB.HOST,
@@ -110,7 +112,7 @@ export class AdbManager extends EventEmitter {
     this.reconnectingWireless = true;
     try {
       for (const target of this.wirelessTargets) {
-        if (!this.connectedDevices.has(target)) await this.connectWirelessIp(target);
+        if (!this.connectedDevices.has(target)) await this.connectWirelessIp(target, true);
       }
     } finally {
       this.reconnectingWireless = false;
@@ -135,6 +137,7 @@ export class AdbManager extends EventEmitter {
 
       for (const rawDevice of adbDevices) {
         const serial = String(rawDevice.serial);
+        if (this.isDisconnectRequested(serial)) continue;
         currentSerials.add(serial);
 
         if (!this.connectedDevices.has(serial)) {
@@ -144,6 +147,7 @@ export class AdbManager extends EventEmitter {
             const adb = new Adb(transport);
 
             const info = await this.queryDeviceDetails(adb, serial, rawDevice.model);
+            if (this.isDisconnectRequested(serial)) continue;
             this.connectedDevices.set(serial, { adb, info });
 
             provisionQuestHeadset(adb, serial).catch(e => console.warn(e));
@@ -177,10 +181,38 @@ export class AdbManager extends EventEmitter {
     return this.getDeviceList();
   }
 
-  public async connectWirelessIp(target: string): Promise<{ success: boolean; message: string }> {
+  private queueWirelessOperation<T>(endpoint: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.wirelessOperations.get(endpoint) ?? Promise.resolve();
+    const task = previous.catch(() => {}).then(operation).finally(() => {
+      if (this.wirelessOperations.get(endpoint) === task) this.wirelessOperations.delete(endpoint);
+    });
+    this.wirelessOperations.set(endpoint, task);
+    return task;
+  }
+
+  private async refreshAfterWirelessChange(): Promise<void> {
+    // A poll already in flight may have read the device list before the command ran.
+    await this.refreshPromise;
+    await this.refreshDevices();
+  }
+
+  public async connectWirelessIp(target: string, automatic = false, intentRevision = this.wirelessIntentRevision): Promise<{ success: boolean; message: string }> {
     const formatted = parseEndpoint(target, CONFIG.ADB.AUTO_CONNECT_PORT);
     if (!formatted) return { success: false, message: 'Enter a valid IPv4 address and port, such as 192.168.1.101:5555.' };
+    const disconnectedAt = this.manuallyDisconnected.get(formatted);
+    if (!automatic && disconnectedAt !== undefined && disconnectedAt <= intentRevision) {
+      this.manuallyDisconnected.delete(formatted);
+    }
 
+    return this.queueWirelessOperation(formatted, () => {
+      if (this.manuallyDisconnected.has(formatted)) {
+        return Promise.resolve({ success: false, message: `${formatted} was manually disconnected.` });
+      }
+      return this.connectWirelessEndpoint(formatted);
+    });
+  }
+
+  private async connectWirelessEndpoint(formatted: string): Promise<{ success: boolean; message: string }> {
     console.log(`[AdbManager] Executing adb connect ${formatted}...`);
     try {
       // Use a timeout to prevent hanging indefinitely
@@ -188,9 +220,12 @@ export class AdbManager extends EventEmitter {
       const output = stdout.trim();
       console.log(`[AdbManager] adb connect response: ${output}`);
 
-      if (output.includes('connected to') || output.includes('already connected')) {
+      if (/^(?:already )?connected to\b/i.test(output)) {
+        if (this.manuallyDisconnected.has(formatted)) {
+          return { success: false, message: `${formatted} was manually disconnected.` };
+        }
         this.wirelessTargets.add(formatted);
-        await this.refreshDevices();
+        await this.refreshAfterWirelessChange();
         return { success: true, message: `Connected to ${formatted}` };
       }
       if (/10013|forbidden by its access permissions/i.test(output)) {
@@ -226,6 +261,7 @@ export class AdbManager extends EventEmitter {
   }
 
   public async pairWireless(pairEndpoint: string, code: string, connectEndpoint: string): Promise<{ success: boolean; message: string }> {
+    const intentRevision = this.wirelessIntentRevision;
     const pairingTarget = parseEndpoint(pairEndpoint);
     const deviceTarget = parseEndpoint(connectEndpoint);
     if (!pairingTarget || !deviceTarget || !/^\d{6}$/.test(code.trim())) {
@@ -235,13 +271,14 @@ export class AdbManager extends EventEmitter {
       const { stdout, stderr } = await execFileAsync(CONFIG.ADB.CLI_PATH, ['pair', pairingTarget, code.trim()], { timeout: 15000 });
       const output = `${stdout} ${stderr}`;
       if (!/successfully paired/i.test(output)) return { success: false, message: output.trim() || 'ADB pairing failed.' };
-      return await this.connectWirelessIp(deviceTarget);
+      return await this.connectWirelessIp(deviceTarget, false, intentRevision);
     } catch (err: any) {
       return { success: false, message: `ADB pairing failed: ${err.message}` };
     }
   }
 
   public async enableWireless(deviceId: string): Promise<{ success: boolean; message: string }> {
+    const intentRevision = this.wirelessIntentRevision;
     const device = this.connectedDevices.get(deviceId);
     if (!device || device.info.isWireless) return { success: false, message: 'Connect a USB headset first, then choose Enable Wi-Fi for that headset.' };
     try {
@@ -252,7 +289,7 @@ export class AdbManager extends EventEmitter {
       let result = { success: false, message: 'Wireless ADB did not become ready.' };
       for (let attempt = 0; attempt < 3; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 1500 + attempt * 1000));
-        result = await this.connectWirelessIp(`${ip}:${CONFIG.ADB.AUTO_CONNECT_PORT}`);
+        result = await this.connectWirelessIp(`${ip}:${CONFIG.ADB.AUTO_CONNECT_PORT}`, false, intentRevision);
         if (result.success) break;
       }
       return result.success
@@ -264,11 +301,22 @@ export class AdbManager extends EventEmitter {
   }
 
   public async disconnectDevice(deviceId: string): Promise<{ success: boolean; message: string }> {
+    const wirelessEndpoint = parseEndpoint(deviceId, CONFIG.ADB.AUTO_CONNECT_PORT);
+    const endpoint = wirelessEndpoint ?? deviceId;
+    if (wirelessEndpoint) this.manuallyDisconnected.set(wirelessEndpoint, ++this.wirelessIntentRevision);
+    this.wirelessTargets.delete(endpoint);
+    return this.queueWirelessOperation(endpoint, () => this.disconnectEndpoint(endpoint));
+  }
+
+  public isDisconnectRequested(deviceId: string): boolean {
+    return this.manuallyDisconnected.has(deviceId);
+  }
+
+  private async disconnectEndpoint(deviceId: string): Promise<{ success: boolean; message: string }> {
     console.log(`[AdbManager] Disconnecting device ${deviceId}...`);
-    this.wirelessTargets.delete(deviceId);
     try {
       const { stdout } = await execFileAsync(CONFIG.ADB.CLI_PATH, ['disconnect', deviceId], { timeout: 10000 });
-      await this.refreshDevices();
+      await this.refreshAfterWirelessChange();
       return { success: true, message: stdout.trim() };
     } catch (err: any) {
       return { success: false, message: err.message };

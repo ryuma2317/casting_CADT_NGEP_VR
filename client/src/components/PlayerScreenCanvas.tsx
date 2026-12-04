@@ -27,8 +27,6 @@ export const PlayerScreenCanvas: React.FC<PlayerScreenCanvasProps> = ({
   const dataWsRef = useRef<WebSocket | null>(null);
   const audioPlayerRef = useRef<QuestAudioPlayer | null>(null);
   const transferredRef = useRef(false);
-  const codecRef = useRef(stream.codec);
-  codecRef.current = stream.codec;
 
   const streamId = stream?.id;
   const [fps, setFps] = useState(stream?.fps || 30);
@@ -119,7 +117,6 @@ export const PlayerScreenCanvas: React.FC<PlayerScreenCanvasProps> = ({
 
       ws.onopen = () => {
         if (disposed || dataWsRef.current !== ws) return;
-        workerRef.current?.postMessage({ type: 'reset', payload: { codec: codecRef.current || 'h264' } });
         setStreamError(null);
       };
       ws.onerror = () => {
@@ -132,8 +129,15 @@ export const PlayerScreenCanvas: React.FC<PlayerScreenCanvasProps> = ({
         reconnectTimer = setTimeout(connectDataWs, 750);
       };
       ws.onmessage = (event) => {
-        if (disposed || typeof event.data === 'string') return;
+        if (disposed || dataWsRef.current !== ws || typeof event.data === 'string') return;
         const buffer = event.data as ArrayBuffer;
+        if (buffer.byteLength === 2) {
+          const marker = new Uint8Array(buffer);
+          if (marker[0] === 0x05 && marker[1] <= 1) {
+            workerRef.current?.postMessage({ type: 'reset', payload: { codec: marker[1] === 1 ? 'h265' : 'h264' } });
+          }
+          return;
+        }
         if (buffer.byteLength < 9) return;
 
         const dataView = new DataView(buffer);
@@ -163,12 +167,7 @@ export const PlayerScreenCanvas: React.FC<PlayerScreenCanvasProps> = ({
       worker.postMessage(
         {
           type: 'init',
-          payload: {
-            canvas: offscreen,
-            codec: stream.codec || 'h265',
-            width: stream.width,
-            height: stream.height,
-          },
+          payload: { canvas: offscreen },
         },
         [offscreen]
       );
@@ -214,12 +213,6 @@ export const PlayerScreenCanvas: React.FC<PlayerScreenCanvasProps> = ({
       }
     };
   }, [streamId, stream?.isMock, subscribeMockFrame]);
-
-  useEffect(() => {
-    if (!stream.isMock && workerRef.current) {
-      workerRef.current.postMessage({ type: 'reset', payload: { codec: stream.codec || 'h264' } });
-    }
-  }, [stream.codec, stream.isMock]);
 
   if (!stream || !streamId || streamId === 'undefined') return null;
 
