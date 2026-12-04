@@ -1,5 +1,5 @@
 import fs from 'fs';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import util from 'util';
 import { EventEmitter } from 'events';
 import { Adb } from '@yume-chan/adb';
@@ -9,7 +9,7 @@ import { CONFIG } from '../config';
 import { CropSettings, QuestModel } from '../types';
 import { formatCropString, QUEST_CROP_PRESETS } from './presets';
 
-const execAsync = util.promisify(exec);
+const execFileAsync = util.promisify(execFile);
 
 export interface ScrcpyServerConfig {
   deviceId: string;
@@ -49,7 +49,9 @@ export class ScrcpyStreamServer extends EventEmitter {
 
   private client: AdbScrcpyClient<any> | null = null;
   private isRunning = false;
-  private abortController: AbortController | null = null;
+  private lifecycle: Promise<void> = Promise.resolve();
+  private stopRevision = 0;
+  private startupAbort: AbortController | null = null;
   private streamGeneration = 0;
 
   public lastConfigPacket: Uint8Array | null = null;
@@ -92,7 +94,9 @@ export class ScrcpyStreamServer extends EventEmitter {
     } catch (pushErr: any) {
       console.warn(`[ScrcpyServer] Native pushServer note: ${pushErr.message}. Trying adb push CLI fallback...`);
       try {
-        await execAsync(`"${CONFIG.ADB.CLI_PATH}" -s "${this.deviceId}" push "${CONFIG.SCRCPY.SERVER_JAR_PATH}" ${CONFIG.SCRCPY.DEVICE_SERVER_PATH}`);
+        await execFileAsync(CONFIG.ADB.CLI_PATH, [
+          '-s', this.deviceId, 'push', CONFIG.SCRCPY.SERVER_JAR_PATH, CONFIG.SCRCPY.DEVICE_SERVER_PATH,
+        ], { timeout: 15000 });
         console.log(`[ScrcpyServer] Pushed jar to ${this.deviceId} via CLI fallback.`);
       } catch (cliErr: any) {
         throw new Error(`Could not push scrcpy server to ${this.deviceId}: ${cliErr.message}`);
@@ -103,11 +107,25 @@ export class ScrcpyStreamServer extends EventEmitter {
   /**
    * Start scrcpy streaming session with video and optional audio
    */
-  public async start(): Promise<void> {
-    if (this.isRunning) return;
+  public start(): Promise<void> {
+    const revision = this.stopRevision;
+    return this.enqueue(() => this.startNow(revision));
+  }
 
+  private enqueue(operation: () => Promise<void>): Promise<void> {
+    const task = this.lifecycle.then(operation);
+    this.lifecycle = task.catch(() => {});
+    return task;
+  }
+
+  private async startNow(revision: number): Promise<void> {
+    if (this.isRunning || revision !== this.stopRevision) return;
+
+    const startup = new AbortController();
+    this.startupAbort = startup;
     try {
       await this.pushServerJar();
+      if (revision !== this.stopRevision) return;
 
       const cropStr = formatCropString(this.cropSettings);
       console.log(`[ScrcpyServer] Starting scrcpy on ${this.deviceId} (Codec: ${this.codec}, FPS: ${this.fps}, Bitrate: ${this.bitrate}, Audio: ${this.audioEnabled ? `ON (${this.audioSource})` : 'OFF'}, Crop: ${cropStr || 'none'})...`);
@@ -138,17 +156,26 @@ export class ScrcpyStreamServer extends EventEmitter {
 
       const adbOptions = new AdbScrcpyOptions3_3_3(scrcpyOptionsInit, { version: '3.3.4' });
 
-      this.client = await AdbScrcpyClient.start(
+      const client = await AdbScrcpyClient.start(
         this.adb,
         CONFIG.SCRCPY.DEVICE_SERVER_PATH,
         adbOptions
       );
 
-      this.isRunning = true;
-      const generation = ++this.streamGeneration;
-      this.abortController = new AbortController();
+      this.client = client;
+      if (revision !== this.stopRevision) {
+        await this.stopNow();
+        return;
+      }
 
-      const videoStream = await this.client.videoStream;
+      const canceled = new Promise<undefined>((resolve) => {
+        startup.signal.addEventListener('abort', () => resolve(undefined), { once: true });
+      });
+      const videoStream = await Promise.race([client.videoStream, canceled]);
+      if (revision !== this.stopRevision) {
+        await this.stopNow();
+        return;
+      }
       if (!videoStream) {
         throw new Error('No video stream returned from Scrcpy server');
       }
@@ -163,6 +190,8 @@ export class ScrcpyStreamServer extends EventEmitter {
         audio: this.audioEnabled,
       });
 
+      this.isRunning = true;
+      const generation = ++this.streamGeneration;
       this.emit('started', {
         deviceId: this.deviceId,
         codec: this.codec,
@@ -178,12 +207,13 @@ export class ScrcpyStreamServer extends EventEmitter {
       void this.processVideoPackets(videoStream.stream, generation);
 
       // Stream audio packets if enabled
-      if (this.audioEnabled && this.client.audioStream) {
-        this.client.audioStream.then((audioMeta) => {
+      if (this.audioEnabled && client.audioStream) {
+        client.audioStream.then((audioMeta) => {
+          if (generation !== this.streamGeneration) return;
           if (audioMeta && audioMeta.type === 'success') {
             console.log(`[ScrcpyServer] Audio stream active on ${this.deviceId} (${this.audioSource})`);
             this.processAudioPackets(audioMeta.stream, generation).catch((err) => {
-              if (this.isRunning) {
+              if (this.isRunning && generation === this.streamGeneration) {
                 console.warn(`[ScrcpyServer] Audio stream ended on ${this.deviceId}:`, err.message);
               }
             });
@@ -198,13 +228,12 @@ export class ScrcpyStreamServer extends EventEmitter {
       }
 
     } catch (err: any) {
-      this.isRunning = false;
-      if (this.client) {
-        await this.client.close().catch(() => {});
-        this.client = null;
-      }
+      await this.stopNow();
+      if (revision !== this.stopRevision) return;
       console.error(`[ScrcpyServer] Failed to start scrcpy on ${this.deviceId}:`, err.message);
       throw err;
+    } finally {
+      this.startupAbort = null;
     }
   }
 
@@ -214,7 +243,7 @@ export class ScrcpyStreamServer extends EventEmitter {
     try {
       while (this.isRunning && generation === this.streamGeneration) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || generation !== this.streamGeneration) break;
         if (!value) continue;
 
         if (value.type === 'configuration') {
@@ -252,7 +281,7 @@ export class ScrcpyStreamServer extends EventEmitter {
     try {
       while (this.isRunning && this.audioEnabled && generation === this.streamGeneration) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || generation !== this.streamGeneration) break;
         if (!value) continue;
 
         if (value.type === 'configuration') {
@@ -270,7 +299,7 @@ export class ScrcpyStreamServer extends EventEmitter {
         }
       }
     } catch (err: any) {
-      if (this.isRunning && this.audioEnabled) {
+      if (this.isRunning && this.audioEnabled && generation === this.streamGeneration) {
         console.warn(`[ScrcpyServer] Audio read warning on ${this.deviceId}:`, err.message);
       }
     } finally {
@@ -280,45 +309,56 @@ export class ScrcpyStreamServer extends EventEmitter {
     }
   }
 
-  public async setCrop(crop: CropSettings): Promise<void> {
-    this.cropSettings = crop;
-    if (this.isRunning) {
-      console.log(`[ScrcpyServer] Updating crop settings for ${this.deviceId}...`);
-      await this.stop();
-      await this.start();
-    }
+  public setCrop(crop: CropSettings): Promise<void> {
+    return this.reconfigure(() => {
+      this.cropSettings = crop;
+      return true;
+    });
   }
 
-  public async setCodec(codec: 'h265' | 'h264'): Promise<void> {
-    if (this.codec === codec) return;
-    this.codec = codec;
-    if (this.isRunning) {
-      console.log(`[ScrcpyServer] Switching codec to ${codec} on ${this.deviceId}...`);
-      await this.stop();
-      await this.start();
-    }
+  public setCodec(codec: 'h265' | 'h264'): Promise<void> {
+    return this.reconfigure(() => {
+      if (this.codec === codec) return false;
+      this.codec = codec;
+      return true;
+    });
   }
 
-  public async setAudio(enabled: boolean, source?: 'output' | 'mic'): Promise<void> {
-    const newSource = source || this.audioSource;
-    if (this.audioEnabled === enabled && this.audioSource === newSource) return;
-    this.audioEnabled = enabled;
-    this.audioSource = newSource;
-    if (this.isRunning) {
-      console.log(`[ScrcpyServer] Updating audio on ${this.deviceId}: enabled=${enabled}, source=${newSource}...`);
-      await this.stop();
-      await this.start();
-    }
+  public setAudio(enabled: boolean, source?: 'output' | 'mic'): Promise<void> {
+    return this.reconfigure(() => {
+      const newSource = source || this.audioSource;
+      if (this.audioEnabled === enabled && this.audioSource === newSource) return false;
+      this.audioEnabled = enabled;
+      this.audioSource = newSource;
+      return true;
+    });
   }
 
-  public async stop(): Promise<void> {
+  private reconfigure(update: () => boolean): Promise<void> {
+    const revision = this.stopRevision;
+    return this.enqueue(async () => {
+      if (revision !== this.stopRevision || !update() || !this.isRunning) return;
+      await this.stopNow();
+      try {
+        await this.startNow(revision);
+      } catch (err) {
+        this.emit('error', err);
+        throw err;
+      }
+    });
+  }
+
+  public stop(): Promise<void> {
+    this.stopRevision++;
     this.isRunning = false;
     this.streamGeneration++;
-    if (this.abortController) {
-      this.abortController.abort();
-      this.abortController = null;
-    }
+    this.startupAbort?.abort();
+    return this.enqueue(() => this.stopNow());
+  }
 
+  private async stopNow(): Promise<void> {
+    this.isRunning = false;
+    this.streamGeneration++;
     if (this.client) {
       try {
         await this.client.close();

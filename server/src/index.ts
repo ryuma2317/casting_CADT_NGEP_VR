@@ -1,14 +1,15 @@
 import http from 'http';
 import path from 'path';
 import express from 'express';
-import cors from 'cors';
 import { CONFIG } from './config';
 import { AdbManager } from './adb/adbManager';
 import { VRStreamingServer } from './ws/wsServer';
+import { OperatorAccess } from './operatorAccess';
 
 async function bootstrap() {
   const app = express();
-  app.use(cors());
+  const operatorAccess = new OperatorAccess();
+  app.use(operatorAccess.middleware);
   app.use(express.json());
 
   // Serve static assets (e.g. logos)
@@ -24,7 +25,7 @@ async function bootstrap() {
   const adbManager = new AdbManager();
 
   // Initialize WebSocket Streaming Server
-  const streamingServer = new VRStreamingServer(server, adbManager, viewerServer);
+  const streamingServer = new VRStreamingServer(server, adbManager, viewerServer, operatorAccess);
 
   // REST API Routes
   app.get('/api/health', (req, res) => {
@@ -47,18 +48,22 @@ async function bootstrap() {
   });
 
   // Audio Toggle API (true/false)
-  app.post('/api/audio/toggle', (req, res) => {
+  app.post('/api/audio/toggle', async (req, res) => {
     const { enabled, source } = req.body || {};
     const newStatus = typeof enabled === 'boolean' ? enabled : !streamingServer.getAudioEnabled();
-    streamingServer.setAudioEnabled(newStatus, source);
-    res.json({ success: true, audioEnabled: newStatus, source: source || CONFIG.AUDIO.SOURCE });
+    if (source !== undefined && source !== 'output' && source !== 'mic') {
+      return res.status(400).json({ success: false, message: 'Audio source must be output or mic.' });
+    }
+    const audioSource = source ?? streamingServer.getAudioSource();
+    await streamingServer.setAudioEnabled(newStatus, audioSource);
+    res.json({ success: true, audioEnabled: newStatus, source: audioSource });
   });
 
   app.get('/api/audio', (req, res) => {
     res.json({
       enabled: streamingServer.getAudioEnabled(),
       codec: CONFIG.AUDIO.CODEC,
-      source: CONFIG.AUDIO.SOURCE,
+      source: streamingServer.getAudioSource(),
     });
   });
 
@@ -74,7 +79,7 @@ async function bootstrap() {
 
   app.post('/api/connect', async (req, res) => {
     const { target } = req.body || {};
-    if (!target) {
+    if (typeof target !== 'string' || !target.trim()) {
       return res.status(400).json({ success: false, error: 'target IP is required' });
     }
     const result = await adbManager.connectWirelessIp(target);
@@ -94,10 +99,10 @@ async function bootstrap() {
 
   app.post('/api/disconnect', async (req, res) => {
     const { deviceId } = req.body || {};
-    if (!deviceId) {
+    if (typeof deviceId !== 'string' || !deviceId.trim()) {
       return res.status(400).json({ success: false, error: 'deviceId is required' });
     }
-    const result = await adbManager.disconnectDevice(deviceId);
+    const result = await streamingServer.disconnectDevice(deviceId.trim());
     res.json(result);
   });
 

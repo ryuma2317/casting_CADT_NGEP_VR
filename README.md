@@ -21,6 +21,8 @@ npm start
 
 For a showcase, stop `npm start` and run `npm run showcase`. This builds the client once and serves the dashboard and WebSockets together at [http://localhost:8082](http://localhost:8082), without the Vite development proxy.
 
+The operator dashboard and development proxy listen on localhost by default. For remote operator access, set `HOST` and `OPERATOR_PASSWORD`, run the production build, and serve the operator port through an HTTPS reverse proxy that preserves the original Host header. Sign in as `operator` with the configured password. Share the separate watch-only port with viewers.
+
 ### Share the live Quest view with your team
 
 One Quest stream can be watched on multiple laptops or tablets at once. The operator dashboard stays on the casting PC at `http://localhost:8082`. A separate watch-only server listens on `127.0.0.1:8083`; its browser interface has no device controls, and the server rejects control messages and write API requests on that port.

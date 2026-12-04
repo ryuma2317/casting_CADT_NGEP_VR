@@ -21,6 +21,7 @@ export class StreamSession extends EventEmitter {
   private scrcpyServer: ScrcpyStreamServer | null = null;
   private mockGenerator: MockVRStreamGenerator | null = null;
   private clients: Set<WebSocket> = new Set();
+  private destroyed = false;
 
   private startedAt = Date.now();
   private totalFrames = 0;
@@ -88,12 +89,15 @@ export class StreamSession extends EventEmitter {
     server.on('started', (meta) => {
       this.lastConfigPacket = null;
       this.lastAudioConfigPacket = null;
-      for (const ws of this.clients) this.waitingForKeyframe.set(ws, true);
       this.width = meta.width;
       this.height = meta.height;
       this.codec = meta.codec;
       this.audioEnabled = meta.audioEnabled ?? this.audioEnabled;
       this.audioSource = meta.audioSource ?? this.audioSource;
+      for (const ws of this.clients) {
+        this.waitingForKeyframe.set(ws, true);
+        this.sendStreamReset(ws);
+      }
       this.emit('metadata', this.getInfo());
     });
 
@@ -145,7 +149,7 @@ export class StreamSession extends EventEmitter {
     for (const ws of this.clients) {
       if (ws.readyState === WebSocket.OPEN) {
         if (typeByte !== 0x00) {
-          if (ws.bufferedAmount > CONFIG.SCRCPY.BACKPRESSURE_BUFFER_LIMIT_BYTES) {
+          if (!this.canBuffer(ws, binaryPacket.length)) {
             this.waitingForKeyframe.set(ws, true);
             this.droppedFrames++;
             continue;
@@ -157,11 +161,7 @@ export class StreamSession extends EventEmitter {
           if (typeByte === 0x01) this.waitingForKeyframe.set(ws, false);
         }
 
-        try {
-          ws.send(binaryPacket, { binary: true });
-        } catch (e) {
-          // Socket error handled in close
-        }
+        this.sendBinary(ws, binaryPacket, typeByte === 0x00);
       }
     }
   }
@@ -190,39 +190,62 @@ export class StreamSession extends EventEmitter {
     const binaryPacket = Buffer.concat([header, Buffer.from(packet.data)]);
 
     for (const ws of this.clients) {
-      if (ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(binaryPacket, { binary: true });
-        } catch {
-          // ignore
-        }
-      }
+      this.sendBinary(ws, binaryPacket, typeByte === 0x03);
     }
+  }
+
+  private canBuffer(ws: WebSocket, length: number): boolean {
+    return ws.bufferedAmount === 0 ||
+      ws.bufferedAmount + length <= CONFIG.SCRCPY.BACKPRESSURE_BUFFER_LIMIT_BYTES;
+  }
+
+  private sendBinary(ws: WebSocket, packet: Buffer, required = false): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (!this.canBuffer(ws, packet.length)) {
+      // A fresh subscription will replay the required stream configuration.
+      if (required) ws.terminate();
+      return;
+    }
+    ws.send(packet, { binary: true }, (error) => {
+      if (error) ws.terminate();
+    });
+  }
+
+  private sendStreamReset(ws: WebSocket): void {
+    // 0x05 marks a new decoder generation, followed by the codec (0 = H.264, 1 = H.265).
+    this.sendBinary(ws, Buffer.from([0x05, this.codec === 'h265' ? 1 : 0]), true);
   }
 
   private broadcastJson(payload: any): void {
     const msg = JSON.stringify(payload);
     for (const ws of this.clients) {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(msg);
+      if (ws.readyState === WebSocket.OPEN && this.canBuffer(ws, Buffer.byteLength(msg))) {
+        ws.send(msg, (error) => {
+          if (error) ws.terminate();
+        });
       }
     }
   }
 
   public addClient(ws: WebSocket): void {
+    if (ws.readyState !== WebSocket.OPEN || this.clients.has(ws)) return;
+    if (this.destroyed) {
+      ws.close(1012, 'Stream restarted');
+      return;
+    }
+    ws.once('close', () => this.removeClient(ws));
     this.clients.add(ws);
     this.waitingForKeyframe.set(ws, true);
     console.log(`[StreamSession] Client subscribed to stream ${this.id}. Total viewers: ${this.clients.size}`);
 
+    if (!this.isMock) this.sendStreamReset(ws);
     // Send video config (SPS/PPS) immediately
     if (this.lastConfigPacket) {
       const header = Buffer.alloc(9);
       header.writeUInt8(0x00, 0);
       header.writeBigInt64BE(BigInt(Date.now()), 1);
       const binaryPacket = Buffer.concat([header, Buffer.from(this.lastConfigPacket)]);
-      try {
-        ws.send(binaryPacket, { binary: true });
-      } catch {}
+      this.sendBinary(ws, binaryPacket, true);
     }
 
     // Send audio config immediately if available
@@ -231,14 +254,8 @@ export class StreamSession extends EventEmitter {
       header.writeUInt8(0x03, 0);
       header.writeBigInt64BE(BigInt(Date.now()), 1);
       const binaryPacket = Buffer.concat([header, Buffer.from(this.lastAudioConfigPacket)]);
-      try {
-        ws.send(binaryPacket, { binary: true });
-      } catch {}
+      this.sendBinary(ws, binaryPacket, true);
     }
-
-    ws.on('close', () => {
-      this.removeClient(ws);
-    });
   }
 
   public removeClient(ws: WebSocket): void {
@@ -263,21 +280,21 @@ export class StreamSession extends EventEmitter {
   }
 
   public async setCodec(codec: 'h265' | 'h264'): Promise<void> {
-    this.codec = codec;
     if (this.scrcpyServer) {
       await this.scrcpyServer.setCodec(codec);
+    } else {
+      this.codec = codec;
     }
   }
 
   public async setAudio(enabled: boolean, source?: 'output' | 'mic'): Promise<void> {
-    this.audioEnabled = enabled;
-    if (source) this.audioSource = source;
     if (this.scrcpyServer) {
       await this.scrcpyServer.setAudio(enabled, source);
     }
   }
 
   public async destroy(): Promise<void> {
+    this.destroyed = true;
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
       this.statsTimer = null;
